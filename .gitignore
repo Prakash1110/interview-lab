@@ -1,0 +1,18 @@
+**/.gradle/
+**/build/
+**/data/
+**/node_modules/
+**/.next/
+**/*.tsbuildinfo
+**/hs_err_pid*.log
+**/replay_pid*.log
+**/.env*
+!**/.env.example
+
+/.interview-lab/
+
+# Local IDE settings and database artifacts
+/.idea/
+*.mv.db
+*.trace.db
+*.dpapi

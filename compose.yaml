@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: interview_lab
+      POSTGRES_USER: interview
+      POSTGRES_PASSWORD: "${INTERVIEW_DB_PASSWORD:-interview-local}"
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - interview_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "interview", "-d", "interview_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  interview_data:
