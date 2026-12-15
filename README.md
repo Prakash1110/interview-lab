@@ -59,25 +59,8 @@ With both keys set, new sessions use Gemini. Existing sessions keep the provider
 (Invoke-RestMethod http://127.0.0.1:8081/api/status).mode
 ```
 
-### PostgreSQL through Docker
-
-[Compose](compose.yaml) is another way to run just the database. With the native launcher stopped, run this from the project root, then start the frontend separately as shown above.
-
-```powershell
-$env:INTERVIEW_DB_PASSWORD = 'interview-local'
-docker compose up -d --wait postgres
-$env:INTERVIEW_DB_URL = 'jdbc:postgresql://127.0.0.1:5434/interview_lab'
-$env:INTERVIEW_DB_USER = 'interview'
-cd .\backend
-.\gradlew.bat bootRun
-```
-
 ## Local data
 
 I built this for local practice. Session access is scoped to the browser’s workspace key, so clearing site data also removes that browser’s access to its saved sessions. H2, native PostgreSQL, and Docker PostgreSQL each have their own session history.
 
 When using Gemini or OpenAI, the selected provider receives the résumé and job description for question planning, plus answer text for follow-ups and feedback. I can review and edit the extracted résumé before starting the interview. [Gemini API data terms](https://ai.google.dev/gemini-api/docs/terms)
-
-## Credits
-
-I used [Web Dev Simplified’s AI-powered job prep project](https://github.com/WebDevSimplified/ai-powered-job-prep) as a reference for the interview flow. The system design reports link to the original diagram publishers and their licenses.
