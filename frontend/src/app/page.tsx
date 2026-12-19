@@ -1,13 +1,22 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, AudioLines, BookOpen, BriefcaseBusiness, Check, ChevronRight, Clock3,
-  FileText, History as HistoryIcon, Lightbulb, ListChecks, MessageSquare, Mic, Network, Plus, Sparkles, Square, Trash2, Upload, Volume2 } from "lucide-react";
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { activeKey, api, type DesignDifficulty, type Focus, type History, type Interview, type Mode } from "./client";
+import { ArrowLeft, ArrowRight, AudioLines, BookOpen, BriefcaseBusiness, Check, ChevronRight, Clock3, LayoutDashboard,
+  FileText, History as HistoryIcon, Lightbulb, ListChecks, LogOut, MessageSquare, Mic, Network, Plus, Sparkles, Square, Trash2, Upload, Volume2 } from "lucide-react";
+import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ApiError, request, type DesignDifficulty, type Focus, type History, type Interview, type Mode } from "./client";
+import { accountRequest, currentViewer, legacyActiveKey, legacyKey, restoreAuth, serverViewer, signOut,
+  subscribeAuth, watchAuthTabs, type Viewer } from "./auth";
+import { AuthScreen } from "./auth-screen";
+import { AccountProfile } from "./account-profile";
+import { Dashboard } from "./dashboard";
+import { ResumeMatch } from "./resume-match";
+import { EvaluationPanel, FollowUpPanel, historyStatus, isEvaluating } from "./evaluation-panel";
+import { DocumentTools, SavedDocuments, extractDocument, useLibrary } from "./documents";
 import { useInterviewVoice } from "./interview-voice";
 import { SystemDesignReference } from "./system-design-reference";
 
 const ANSWER_LIMIT = 3000;
+const SESSION_PAGE_SIZE = 30;
 
 const sample = {
   role: "Backend Engineer",
@@ -30,7 +39,33 @@ const designDifficulties: { id: DesignDifficulty; title: string; description: st
 const modeLabels = { DEMO: "Demo mode", OPENAI: "OpenAI mode" };
 
 export default function Page() {
-  const [view, setView] = useState<"setup" | "system-design" | "history" | "session">("setup");
+  const viewer = useSyncExternalStore(subscribeAuth, currentViewer, serverViewer);
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    const stopWatching = watchAuthTabs();
+    void restoreAuth();
+    return stopWatching;
+  }, []);
+
+  function logout() {
+    setNotice("");
+    void signOut().catch(problem => {
+      setNotice(problem instanceof Error ? problem.message : "The server could not finish signing out.");
+    });
+  }
+
+  if (!viewer) return <AuthScreen loading={viewer === undefined} notice={notice} />;
+  return <Workspace key={viewer.id} viewer={viewer} logout={logout} />;
+}
+
+function Workspace({ viewer, logout }: { viewer: Viewer; logout: () => void }) {
+  const activeKey = "interview-lab-active:" + viewer.id;
+  const dismissedKey = "interview-lab-legacy-dismissed:" + viewer.id;
+  function api<T>(path: string, init?: RequestInit) {
+    return accountRequest<T>(viewer, path, init);
+  }
+  const [view, setView] = useState<"dashboard" | "setup" | "system-design" | "history" | "session">("dashboard");
   const [mode, setMode] = useState<Mode>();
   const [role, setRole] = useState("");
   const [resume, setResume] = useState("");
@@ -40,20 +75,41 @@ export default function Page() {
   const [designDifficulty, setDesignDifficulty] = useState<DesignDifficulty>("MEDIUM");
   const [session, setSession] = useState<Interview>();
   const [records, setRecords] = useState<History[]>([]);
+  const [nextHistoryPage, setNextHistoryPage] = useState<number>();
+  const [legacyCount, setLegacyCount] = useState(0);
+  const [hasLegacy, setHasLegacy] = useState(false);
+  const [legacyDismissed, setLegacyDismissed] = useState(false);
   const [answer, setAnswer] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [uploadName, setUploadName] = useState("");
   const [dragging, setDragging] = useState(false);
+  const library = useLibrary(viewer, view === "dashboard" || view === "setup", item => {
+    const isResume = item.kind === "RESUME";
+    const current = isResume ? resume : jobDescription;
+    if (current.trim() && current !== item.content &&
+        !window.confirm("Replace the current " + (isResume ? "résumé" : "job description") + " in your interview setup?")) return;
+    if (isResume) {
+      setResume(item.content);
+      setUploadName("");
+    } else {
+      setJobDescription(item.content);
+    }
+    if (view !== "setup") showSetup();
+  });
+  const locked = !!busy || library.pending;
   const upload = useRef<HTMLInputElement>(null);
   const answerInput = useRef<HTMLTextAreaElement>(null);
+  const sendingTurn = useRef(false);
   const current = session?.turns.at(-1);
   const finished = session?.feedback;
   const design = session?.design;
+  const mockView = view === "setup" || (view === "session" && !design);
   const designView = view === "system-design" || (view === "session" && Boolean(design));
   const isFinalAnswer = current?.number === session?.questionCount && Boolean(design || current?.followUp);
   const feedbackPending = !finished && isFinalAnswer && current?.answer != null;
-  const voice = useInterviewVoice(view === "session" && !finished && !feedbackPending ? current?.id : undefined, text => {
+  const followUpStatus = session?.followUpStatus;
+  const voice = useInterviewVoice(view === "session" && !finished && !feedbackPending && !followUpStatus ? current?.id : undefined, text => {
     setAnswer(previous => {
       const separator = previous && !/\s$/.test(previous) ? " " : "";
       return (previous + separator + text).slice(0, ANSWER_LIMIT);
@@ -62,18 +118,29 @@ export default function Page() {
 
   useEffect(() => {
     let active = true;
-    api<{ mode: Mode }>("/status").then(result => { if (active) setMode(result.mode); }).catch(() => {});
+    request<{ mode: Mode }>("/status").then(result => { if (active) setMode(result.mode); }).catch(() => {});
     const saved = localStorage.getItem(activeKey);
     if (saved) {
-      api<Interview>(`/interviews/${saved}`).then(result => {
-        if (active) {
+      accountRequest<Interview>(viewer, `/interviews/${saved}`).then(result => {
+        if (active && localStorage.getItem(activeKey) === saved) {
           setSession(result);
           setView("session");
         }
       }).catch(() => {});
     }
+    if (legacyKey()) {
+      setHasLegacy(true);
+      setLegacyDismissed(localStorage.getItem(dismissedKey) === "1");
+      accountRequest<{ count: number }>(viewer, "/auth/legacy")
+        .then(result => { if (active) setLegacyCount(result.count); })
+        .catch(() => { if (active) setError("Could not check guest sessions. Open Session history to try again."); });
+    }
     return () => { active = false; };
-  }, []);
+  }, [activeKey, dismissedKey, viewer]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [view]);
 
   async function run(label: string, work: () => Promise<void>) {
     setBusy(label);
@@ -90,16 +157,73 @@ export default function Page() {
     localStorage.setItem(activeKey, interview.id);
   }
 
-  function showSetup(destination: "setup" | "system-design" = "setup") {
+  function showSetup(destination: "setup" | "system-design" | "dashboard" = "setup") {
+    library.clear();
     setError("");
     setView(destination);
     localStorage.removeItem(activeKey);
   }
 
+  function openInterview(id: string) {
+    void run("Opening interview…", async () => showSession(await api<Interview>("/interviews/" + id)));
+  }
+
+  function reuseMaterials(id: string) {
+    void run("Loading materials…", async () => {
+      const saved = await api<typeof sample>("/interviews/" + id + "/materials");
+      if (((resume && resume !== saved.resume) || (jobDescription && jobDescription !== saved.jobDescription)
+          || (role && role !== saved.role)) && !window.confirm("Replace the current role and documents in your interview setup?")) return;
+      setRole(saved.role);
+      setResume(saved.resume);
+      setJobDescription(saved.jobDescription);
+      setUploadName("");
+      showSetup();
+    });
+  }
+
+  async function loadHistory(page: number) {
+    const results = await api<History[]>(`/interviews?page=${page}`);
+    setRecords(previous => page === 0 ? results : [
+      ...previous, ...results.filter(result => !previous.some(item => item.id === result.id)),
+    ]);
+    setNextHistoryPage(results.length === SESSION_PAGE_SIZE ? page + 1 : undefined);
+  }
+
   function showHistory() {
     setView("history");
     localStorage.removeItem(activeKey);
-    void run("Loading sessions…", async () => setRecords(await api<History[]>("/interviews")));
+    void run("Loading sessions…", async () => {
+      await loadHistory(0);
+      if (hasLegacy) {
+        const preview = await api<{ count: number }>("/auth/legacy");
+        setLegacyCount(preview.count);
+      }
+    });
+  }
+
+  function importGuestHistory() {
+    void run("Importing guest sessions…", async () => {
+      const { count } = await api<{ count: number }>("/auth/legacy", { method: "POST" });
+      setLegacyCount(0);
+      const guestActive = localStorage.getItem(legacyActiveKey);
+      if (count > 0 && guestActive) {
+        const imported = await api<Interview>(`/interviews/${guestActive}`).catch(problem => {
+          if (problem instanceof ApiError && problem.status === 404) return undefined;
+          throw problem;
+        });
+        if (imported) {
+          showSession(imported);
+          return;
+        }
+      }
+      setView("history");
+      await loadHistory(0);
+    });
+  }
+
+  function declineImport() {
+    localStorage.setItem(dismissedKey, "1");
+    setLegacyDismissed(true);
   }
 
   function loadSample() {
@@ -113,11 +237,7 @@ export default function Page() {
   async function extract(file?: File) {
     if (!file || busy) return;
     await run("Reading résumé…", async () => {
-      if (file.size > 10 * 1024 * 1024) throw new Error("Choose a file smaller than 10 MB.");
-      const body = new FormData();
-      body.append("file", file);
-      const result = await api<{ text: string }>("/resumes/extract", { method: "POST", body });
-      setResume(result.text);
+      setResume(await extractDocument(viewer, file));
       setUploadName(file.name);
     });
   }
@@ -146,36 +266,46 @@ export default function Page() {
     });
   }
 
-  function submitAnswer(event: FormEvent) {
-    event.preventDefault();
-    if (!session || !current || feedbackPending || voice.dictating || !answer.trim()) return;
+  function submitTurn(action: "answers" | "follow-up") {
+    if (locked || sendingTurn.current || !session || !current || feedbackPending || voice.dictating) return;
+    const retry = action === "follow-up";
+    if (retry ? followUpStatus !== "FAILED" : current.answer != null || !answer.trim()) return;
+    sendingTurn.current = true;
     voice.stopReading();
     const path = `/interviews/${session.id}`;
-    void run(isFinalAnswer ? "Saving your answer and generating feedback…" : "Reviewing your answer…", async () => {
+    const body = retry ? { turnId: current.id } : { turnId: current.id, text: answer };
+    const label = retry ? "Requesting follow-up…" : isFinalAnswer ? "Saving your final answer…" : "Saving your answer…";
+    void run(label, async () => {
       try {
-        showSession(await api<Interview>(`${path}/answers`, {
-          method: "POST", body: JSON.stringify({ turnId: current.id, text: answer }),
-        }));
+        showSession(await api<Interview>(path + "/" + action, { method: "POST", body: JSON.stringify(body) }));
       } catch (problem) {
-        if (isFinalAnswer) {
-          const refreshed = await api<Interview>(path).catch(() => undefined);
-          if (refreshed?.feedback) {
-            showSession(refreshed);
-            return;
-          }
-          const savedTurn = refreshed?.turns.at(-1);
-          if (refreshed && savedTurn?.id === current.id && savedTurn.answer != null) {
-            showSession(refreshed);
-          }
+        // The server may have saved this turn and advanced even if its response never arrived.
+        const refreshed = await api<Interview>(path).catch(() => undefined);
+        const saved = refreshed?.turns.find(turn => turn.id === current.id);
+        if (!refreshed || saved?.answer == null) throw problem;
+        showSession(refreshed);
+        if (!retry && saved.answer !== answer.trim()) {
+          throw new Error("A different answer was already saved for this question. Showing the saved interview.");
         }
-        throw problem;
+        if (refreshed.followUpStatus === "FAILED") throw problem;
+      } finally {
+        sendingTurn.current = false;
       }
     });
   }
 
   function scoreSession(interview: Interview) {
-    void run(interview.feedback ? "Scoring saved answers…" : "Generating feedback…", async () => {
-      showSession(await api<Interview>(`/interviews/${interview.id}/score`, { method: "POST" }));
+    if (locked || isEvaluating(interview.evaluation)) return;
+    const path = "/interviews/" + interview.id;
+    void run("Requesting feedback…", async () => {
+      try {
+        showSession(await api<Interview>(path + "/score", { method: "POST" }));
+      } catch (problem) {
+        // A lost response can still mean the worker has the request.
+        const saved = await api<Interview>(path).catch(() => undefined);
+        if (!saved || (!isEvaluating(saved.evaluation) && saved.feedback?.overallScore == null)) throw problem;
+        showSession(saved);
+      }
     });
   }
 
@@ -185,9 +315,13 @@ export default function Page() {
       await api(`/interviews/${record.id}`, { method: "DELETE" });
       setRecords(current => current.filter(item => item.id !== record.id));
       if (session?.id === record.id) setSession(undefined);
+      if (localStorage.getItem(activeKey) === record.id) localStorage.removeItem(activeKey);
+      await loadHistory(0);
     });
   }
 
+  const evaluationPanel = session && <EvaluationPanel key={session.id + ":" + session.evaluation}
+    interview={session} viewer={viewer} setSession={setSession} onScore={() => scoreSession(session)} busy={locked} />;
   const displayedMode = view === "session" ? session?.mode : mode;
   const difficultyTitle = design && designDifficulties.find(option => option.id === design.difficulty)?.title;
   const showWindowsDictation = voice.enabled && !voice.dictating && /Windows/i.test(navigator.userAgent)
@@ -195,21 +329,25 @@ export default function Page() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <button className="brand" onClick={() => showSetup()} disabled={!!busy} aria-label="Interview Lab home">
+        <button className="brand" onClick={() => showSetup("dashboard")} disabled={locked} aria-label="Interview Lab home">
           <span className="brand-mark"><AudioLines size={21} /></span>
           <span>Interview Lab<small>Practice workspace</small></span>
         </button>
         <nav aria-label="Workspace">
-          <button className={view !== "history" && !designView ? "nav-item selected" : "nav-item"}
-            aria-current={view !== "history" && !designView ? "page" : undefined} disabled={!!busy} onClick={() => showSetup()}>
+          <button className={view === "dashboard" ? "nav-item selected" : "nav-item"}
+            aria-current={view === "dashboard" ? "page" : undefined} disabled={locked} onClick={() => showSetup("dashboard")}>
+            <LayoutDashboard size={18} /><span>Dashboard</span><ChevronRight className="nav-chevron" size={15} />
+          </button>
+          <button className={mockView ? "nav-item selected" : "nav-item"}
+            aria-current={mockView ? "page" : undefined} disabled={locked} onClick={() => showSetup()}>
             <MessageSquare size={18} /><span>Mock interview</span><ChevronRight className="nav-chevron" size={15} />
           </button>
           <button className={designView ? "nav-item selected" : "nav-item"}
-            aria-current={designView ? "page" : undefined} disabled={!!busy} onClick={() => showSetup("system-design")}>
+            aria-current={designView ? "page" : undefined} disabled={locked} onClick={() => showSetup("system-design")}>
             <Network size={18} /><span>System Design</span><ChevronRight className="nav-chevron" size={15} />
           </button>
           <button className={view === "history" ? "nav-item selected" : "nav-item"}
-            aria-current={view === "history" ? "page" : undefined} disabled={!!busy} onClick={showHistory}>
+            aria-current={view === "history" ? "page" : undefined} disabled={locked} onClick={showHistory}>
             <HistoryIcon size={18} /><span>Session history</span><ChevronRight className="nav-chevron" size={15} />
           </button>
         </nav>
@@ -217,25 +355,48 @@ export default function Page() {
       </aside>
       <main>
         <div className="topbar">
-          <span>{view === "history" ? "Session history" : designView ? "System Design" : "Mock interview"}</span>
-          {(displayedMode === "DEMO" || displayedMode === "OPENAI") && (
-            <span className="mode"><i className={displayedMode === "DEMO" ? "demo" : ""} />{modeLabels[displayedMode]}</span>
-          )}
+          <span>{view === "dashboard" ? "Dashboard" : view === "history" ? "Session history" : designView ? "System Design" : "Mock interview"}</span>
+          <div className="account-menu">
+            {(displayedMode === "DEMO" || displayedMode === "OPENAI") && (
+              <span className="mode"><i className={displayedMode === "DEMO" ? "demo" : ""} />{modeLabels[displayedMode]}</span>
+            )}
+            <AccountProfile viewer={viewer} />
+            <button type="button" className="text-button" onClick={logout} disabled={locked}><LogOut size={16} aria-hidden="true" /> Sign out</button>
+          </div>
         </div>
         <div className="workspace">
           {error && <div className="error" role="alert">{error}</div>}
+          {legacyCount > 0 && view !== "session" && (!legacyDismissed || view === "history") && (
+            <section className="card legacy-card" aria-labelledby="legacy-title">
+              <div>
+                <h2 id="legacy-title">Import guest interview history</h2>
+                <p>Move {legacyCount} saved {legacyCount === 1 ? "session" : "sessions"} from this browser to <strong>{viewer.email}</strong>.</p>
+              </div>
+              <div className="legacy-actions">
+                {!legacyDismissed && <button type="button" className="text-button" onClick={declineImport} disabled={locked}>Decide later</button>}
+                <button type="button" className="primary" onClick={importGuestHistory} disabled={locked}>Import {legacyCount === 1 ? "session" : "sessions"}</button>
+              </div>
+            </section>
+          )}
+          {view === "dashboard" && <>
+            <Dashboard viewer={viewer} busy={locked} onNew={() => showSetup()}
+              onDesign={() => showSetup("system-design")} onOpen={openInterview} />
+            <SavedDocuments library={library} disabled={locked} />
+          </>}
+          {library.editor}
           {view === "setup" && <>
             <section className="hero">
               <div className="hero-content">
                 <span className="hero-icon"><Sparkles size={20} /></span>
                 <h1>Set up your interview</h1>
-                <p>Practice with questions tailored to your résumé and the role you’re applying for.</p>
+                <p>Compare your résumé with the job description or practice questions tailored to the role.</p>
               </div>
               <div className="hero-art" aria-hidden="true"><span /><span /><span /><i /><i /><i /></div>
             </section>
             <form onSubmit={start} className="setup-grid">
               <div className="documents">
-                <div className="section-heading"><h2>Interview materials</h2><button type="button" className="text-button" onClick={loadSample} disabled={!!busy}><BookOpen size={16} /> Use sample</button></div>
+                <div className="section-heading"><h2>Interview materials</h2><button type="button" className="text-button" onClick={loadSample} disabled={locked}><BookOpen size={16} /> Use sample</button></div>
+                {library.notice}
                 <section className="card document">
                   <div className="card-title"><span className="icon-tile"><FileText size={19} /></span><div><h3><label htmlFor="resume">Résumé</label></h3><p>Upload a file or paste your experience.</p></div></div>
                   <input type="file" accept=".pdf,.docx,.txt" ref={upload} className="file-input" aria-label="Upload résumé" onChange={event => {
@@ -243,7 +404,7 @@ export default function Page() {
                     event.currentTarget.value = "";
                     void extract(file);
                   }} />
-                  <button type="button" className={dragging ? "drop-zone dragging" : "drop-zone"} disabled={!!busy}
+                  <button type="button" className={dragging ? "drop-zone dragging" : "drop-zone"} disabled={locked}
                     onClick={() => upload.current?.click()} onDragOver={event => { event.preventDefault(); setDragging(true); }}
                     onDragLeave={() => setDragging(false)} onDrop={event => {
                       event.preventDefault(); setDragging(false); void extract(event.dataTransfer.files[0]);
@@ -251,10 +412,13 @@ export default function Page() {
                     <Upload size={17} /><span><strong>{uploadName || "Click to upload"}</strong><small>{uploadName ? "Upload a different file" : "or drag and drop · PDF, DOCX, TXT · up to 10 MB"}</small></span>
                   </button>
                   <textarea id="resume" value={resume} onChange={event => setResume(event.target.value)} maxLength={16000} placeholder="Or paste your résumé here…" rows={3} />
+                  <DocumentTools library={library} kind="RESUME" content={resume}
+                    name={uploadName.replace(/\.[^.]+$/, "")} disabled={locked} />
                 </section>
                 <section className="card document">
                   <div className="card-title"><span className="icon-tile"><BriefcaseBusiness size={19} /></span><div><h3><label htmlFor="job">Job description</label></h3><p>Include the responsibilities and required skills.</p></div></div>
                   <textarea id="job" value={jobDescription} onChange={event => setJobDescription(event.target.value)} maxLength={16000} placeholder="Paste the job description here…" rows={5} />
+                  <DocumentTools library={library} kind="JOB_DESCRIPTION" content={jobDescription} name={role} disabled={locked} />
                 </section>
               </div>
               <div className="settings">
@@ -275,9 +439,10 @@ export default function Page() {
                       <input type="radio" name="count" checked={questionCount === count} onChange={() => setQuestionCount(count)} />{count}
                     </label>)}</div>
                   </fieldset>
-                  <button type="submit" className="primary full" disabled={!!busy}><span>{busy || "Start interview"}</span><ArrowRight size={18} /></button>
+                  <button type="submit" className="primary full" disabled={locked}><span>{busy || "Start interview"}</span><ArrowRight size={18} /></button>
                 </section>
               </div>
+              <ResumeMatch api={api} role={role} resume={resume} jobDescription={jobDescription} disabled={locked} />
             </form>
           </>}
           {view === "system-design" && <>
@@ -293,15 +458,20 @@ export default function Page() {
                 <legend>Difficulty</legend>
                 {designDifficulties.map(option => <label className={designDifficulty === option.id ? "focus active" : "focus"} key={option.id}>
                   <input type="radio" name="difficulty" checked={designDifficulty === option.id}
-                    onChange={() => setDesignDifficulty(option.id)} disabled={!!busy} />
+                    onChange={() => setDesignDifficulty(option.id)} disabled={locked} />
                   <span><strong>{option.title}</strong><small>{option.description}</small></span>
                 </label>)}
               </fieldset>
-              <button type="submit" className="primary full" disabled={!!busy}><span>{busy || "Start design challenge"}</span><ArrowRight size={18} /></button>
+              <button type="submit" className="primary full" disabled={locked}><span>{busy || "Start design challenge"}</span><ArrowRight size={18} /></button>
             </form>
           </>}
           {view === "session" && session && current && <>
-            <button className="text-button back" onClick={showHistory} disabled={!!busy}><ArrowLeft size={16} /> Session history</button>
+            <div className="session-links">
+              <button className="text-button back" onClick={showHistory} disabled={locked}><ArrowLeft size={16} /> Session history</button>
+              {!design && <button className="text-button" onClick={() => reuseMaterials(session.id)} disabled={locked}>
+                <FileText size={16} /> Reuse materials
+              </button>}
+            </div>
             <div className="page-heading">
               <div>
                 <h1>{finished ? (design ? "Your system design feedback" : "Your interview feedback") : (design?.title ?? session.role)}</h1>
@@ -309,7 +479,7 @@ export default function Page() {
                   ? <p>{finished ? `${design.title} · ` : ""}{difficultyTitle ?? design.difficulty} difficulty</p>
                   : <p>{finished ? session.role : feedbackPending ? "All answers submitted." : "Answer one question at a time. Your progress is saved after each turn."}</p>}
               </div>
-              {finished && <button className="primary" onClick={() => showSetup(design ? "system-design" : "setup")} disabled={!!busy}>
+              {finished && <button className="primary" onClick={() => showSetup(design ? "system-design" : "setup")} disabled={locked}>
                 <Plus size={17} /> {design ? "New design challenge" : "New interview"}
               </button>}
             </div>
@@ -334,24 +504,17 @@ export default function Page() {
                 {finished.overallScore != null ? <div className="overall-score">
                   <div><h3>Overall score</h3><p>Average of the {design ? "stage" : "question"} scores</p></div>
                   <strong>{finished.overallScore}<span> / 10</span></strong>
-                </div> : <div className="overall-score">
-                  <div><h3>Score this {design ? "design challenge" : "interview"}</h3><p>Use your saved answers to add scores to this report.</p></div>
-                  <button className="primary" onClick={() => scoreSession(session)} disabled={!!busy}>
-                    {busy || "Score saved answers"}
-                  </button>
-                </div>}
+                </div> : evaluationPanel}
               </section>
               {design && <SystemDesignReference key={session.id} design={design} />}
             </div> : <div className="result-grid">
               {feedbackPending ? <section className="card interview-card">
-                <h2>Feedback pending</h2>
                 {design && <p className="progress-label">{session.questionCount} of {session.questionCount} stages answered</p>}
-                <p>Your answers are saved. Generate feedback to see your scores and practice suggestions.</p>
-                <div className="answer-actions">
-                  <button type="button" className="primary" disabled={!!busy} onClick={() => scoreSession(session)}>
-                    {busy || (error ? "Retry feedback" : "Generate feedback")}<ArrowRight size={18} />
-                  </button>
-                </div>
+                {evaluationPanel}
+              </section> : followUpStatus ? <section className="card interview-card">
+                <p className="progress-label">Question {current.number} of {session.questionCount} · {current.skill}</p>
+                <FollowUpPanel key={current.id + ":" + followUpStatus} interview={session} viewer={viewer}
+                  setSession={setSession} onRetry={() => submitTurn("follow-up")} busy={locked} />
               </section> : <section className="card interview-card">
                 <div className="progress-label">
                   <span>{design ? "Stage" : "Question"} {current.number} of {session.questionCount}</span>
@@ -361,7 +524,7 @@ export default function Page() {
                 <h2>{current.question}</h2>
                 <div className="interview-voice">
                   <button type="button" className="voice-toggle" role="switch" aria-checked={voice.enabled}
-                    aria-controls="interview-voice-options" disabled={!!busy} onClick={voice.toggle}>
+                    aria-controls="interview-voice-options" disabled={locked} onClick={voice.toggle}>
                     <span className="voice-toggle-label"><AudioLines size={17} /> Voice controls</span>
                     <span className="voice-switch" aria-hidden="true" />
                   </button>
@@ -388,7 +551,7 @@ export default function Page() {
                     {voice.mic === "listening" && <p className="voice-listening" role="status">Listening…</p>}
                     {voice.message && <p className="voice-message" role="alert">{voice.message}</p>}
                     {showWindowsDictation && <p className="voice-hint">
-                      <button type="button" className="text-button" disabled={!!busy} onClick={() => {
+                      <button type="button" className="text-button" disabled={locked} onClick={() => {
                         voice.stopReading();
                         answerInput.current?.focus();
                       }}>Focus Your answer</button>
@@ -396,16 +559,16 @@ export default function Page() {
                     </p>}
                   </div>
                 </div>
-                <form onSubmit={submitAnswer}>
+                <form onSubmit={event => { event.preventDefault(); submitTurn("answers"); }}>
                   <label className="field-label" htmlFor="answer">Your answer</label>
-                  <textarea id="answer" ref={answerInput} value={answer} onChange={event => setAnswer(event.target.value)} placeholder="Explain your approach and give a specific example…" rows={7} maxLength={ANSWER_LIMIT} />
-                  <div className="answer-actions"><small>{answer.length} / {ANSWER_LIMIT}</small><button className="primary" disabled={!!busy || voice.dictating || !answer.trim()}>{busy || "Submit answer"}<ArrowRight size={18} /></button></div>
+                  <textarea id="answer" ref={answerInput} readOnly={locked} value={answer} onChange={event => setAnswer(event.target.value)} placeholder="Explain your approach and give a specific example…" rows={7} maxLength={ANSWER_LIMIT} />
+                  <div className="answer-actions"><small>{answer.length} / {ANSWER_LIMIT}</small><button className="primary" disabled={locked || voice.dictating || !answer.trim()}>{busy || "Submit answer"}<ArrowRight size={18} /></button></div>
                 </form>
               </section>}
               <section className="card report transcript">
                 <h2><MessageSquare size={19} /> Previous answers</h2>
-                {session.turns.length === 1 && <p className="muted">Your submitted responses will appear here.</p>}
-                {session.turns.filter(turn => turn.answer).slice().reverse().map(turn => <details key={turn.id}>
+                {session.turns.length === 1 && !current.answer && <p className="muted">Your submitted responses will appear here.</p>}
+                {session.turns.filter(turn => turn.answer).slice().reverse().map(turn => <details key={turn.id} open={!!followUpStatus && turn.id === current.id}>
                   <summary>{turn.followUp ? "Follow-up" : `${design ? "Stage" : "Question"} ${turn.number}`} · {turn.skill}</summary><p>{turn.question}</p><p>{turn.answer}</p>
                 </details>)}
               </section>
@@ -413,7 +576,7 @@ export default function Page() {
           </>}
           {view === "history" && <>
             <div className="page-heading"><div><h1>Session history</h1><p>Resume an interview or design challenge, or revisit your feedback.</p></div>
-              <button className="primary" onClick={() => showSetup()} disabled={!!busy}><Plus size={17} /> New interview</button>
+              <button className="primary" onClick={() => showSetup()} disabled={locked}><Plus size={17} /> New interview</button>
             </div>
             {!records.length ? <div className="card empty"><HistoryIcon size={30} /><h2>{busy || "No interviews yet"}</h2>
               {!busy && <button className="text-button" onClick={() => showSetup()}>Set up an interview <ArrowRight size={16} /></button>}
@@ -421,12 +584,16 @@ export default function Page() {
               <span className="icon-tile">{record.designDifficulty ? <Network size={18} /> : <BriefcaseBusiness size={18} />}</span>
               <div className="history-title">
                 <h2>{record.role}</h2>
-                <p><Clock3 size={14} /> {new Date(record.updatedAt).toLocaleDateString()} · {record.completed ? "Completed" : `${record.answered} / ${record.total}${record.designDifficulty ? " stages" : ""} answered`}</p>
+                <p><Clock3 size={14} /> {new Date(record.updatedAt).toLocaleDateString()} · {historyStatus(record.evaluation) ?? (record.completed ? "Completed" : `${record.answered} / ${record.total}${record.designDifficulty ? " stages" : ""} answered`)}</p>
                 {record.designDifficulty && <p>System Design · {designDifficulties.find(option => option.id === record.designDifficulty)?.title ?? record.designDifficulty}</p>}
               </div>
-              <button className="text-button" disabled={!!busy} onClick={() => void run("Opening interview…", async () => showSession(await api<Interview>(`/interviews/${record.id}`)))}>{record.completed ? "View feedback" : "Resume"} <ChevronRight size={16} /></button>
-              <button className="icon-button" disabled={!!busy} onClick={() => deleteSession(record)} aria-label={`Delete interview for ${record.role}`}><Trash2 size={17} /></button>
+              <button className="text-button" disabled={locked} onClick={() => openInterview(record.id)}>{isEvaluating(record.evaluation) ? "View status" : record.evaluation === "FAILED" ? "Review" : record.completed ? "View feedback" : "Resume"} <ChevronRight size={16} /></button>
+              <button className="icon-button" disabled={locked} onClick={() => deleteSession(record)} aria-label={`Delete interview for ${record.role}`}><Trash2 size={17} /></button>
             </div>)}</div>}
+            {nextHistoryPage !== undefined && <div className="history-more">
+              <button type="button" className="text-button" disabled={locked}
+                onClick={() => void run("Loading more sessions…", () => loadHistory(nextHistoryPage))}>Load more <ChevronRight size={16} /></button>
+            </div>}
           </>}
         </div>
       </main>

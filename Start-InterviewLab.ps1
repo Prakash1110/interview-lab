@@ -9,6 +9,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    # A launcher started by PowerShell 7 can inherit an incompatible security module.
+    $securityManifest = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+    Import-Module -Name $securityManifest -ErrorAction Stop
+}
 $backendDir = Join-Path $PSScriptRoot 'backend'
 $frontendDir = Join-Path $PSScriptRoot 'frontend'
 $localDir = Join-Path $PSScriptRoot '.interview-lab'
@@ -18,7 +23,7 @@ $dbName = 'interview_lab'
 $dbUser = 'interview'
 $frontendUrl = "http://127.0.0.1:$FrontendPort"
 $backendUrl = "http://127.0.0.1:$BackendPort"
-$privateEnv = @{ GEMINI_API_KEY = $null; OPENAI_API_KEY = $null; INTERVIEW_DB_PASSWORD = $null; PGPASSWORD = $null }
+$privateEnv = @{ GEMINI_API_KEY = $null; OPENAI_API_KEY = $null; INTERVIEW_DB_PASSWORD = $null; PGPASSWORD = $null; INTERVIEW_JWT_SIGNING_KEY = $null }
 
 function Assert-PortAvailable([int]$Port, [string]$Service) {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
@@ -49,6 +54,34 @@ function Set-ProcessVariable([string]$Name, $Value) {
     }
 }
 
+function Get-InterviewSigningKey {
+    if ($env:INTERVIEW_JWT_SIGNING_KEY) { return $env:INTERVIEW_JWT_SIGNING_KEY }
+
+    $path = Join-Path $localDir 'jwt-signing-key.dpapi'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $bytes = New-Object byte[] 32
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try {
+            $random.GetBytes($bytes)
+            $secret = ConvertTo-SecureString ([Convert]::ToBase64String($bytes)) -AsPlainText -Force
+            try {
+                [IO.File]::WriteAllText($path, (ConvertFrom-SecureString $secret))
+            } finally {
+                $secret.Dispose()
+            }
+        } finally {
+            $random.Dispose()
+            [Array]::Clear($bytes, 0, $bytes.Length)
+        }
+    }
+    $saved = ConvertTo-SecureString ([IO.File]::ReadAllText($path))
+    try {
+        return [Net.NetworkCredential]::new('', $saved).Password
+    } finally {
+        $saved.Dispose()
+    }
+}
+
 function Start-LoggedProcess {
     param([string]$Program, [string[]]$Arguments, [string]$Directory, [string]$Name, [hashtable]$Environment)
     $previous = @{}
@@ -66,7 +99,10 @@ function Start-LoggedProcess {
             RedirectStandardOutput = Join-Path $logDir "$Name.out.log"
             RedirectStandardError = Join-Path $logDir "$Name.err.log"
         }
-        Start-Process @processOptions
+        $process = Start-Process @processOptions
+        # Keep the process handle open so Windows PowerShell can read the exit code after WaitForExit.
+        [void]$process.Handle
+        return $process
     } finally {
         foreach ($key in $previous.Keys) {
             Set-ProcessVariable $key $previous[$key]
@@ -183,7 +219,7 @@ try {
         Write-Host 'Building the Spring Boot backend.'
         $gradleEnv = $privateEnv.Clone()
         $gradleEnv.JAVA_HOME = Split-Path -Parent (Split-Path -Parent $java)
-        $build = Start-LoggedProcess -Program $env:ComSpec -Arguments @('/d', '/c', 'gradlew.bat --console=plain bootJar') -Directory $backendDir -Name 'build' -Environment $gradleEnv
+        $build = Start-LoggedProcess -Program $env:ComSpec -Arguments @('/d', '/c', 'gradlew.bat --console=plain --no-problems-report bootJar') -Directory $backendDir -Name 'build' -Environment $gradleEnv
         $build.WaitForExit()
         if ($build.ExitCode -ne 0) { throw "Gradle could not build Interview Lab. See $logDir." }
     }
@@ -236,6 +272,7 @@ try {
         INTERVIEW_DB_URL = "jdbc:postgresql://127.0.0.1:$PostgresPort/$dbName"
         INTERVIEW_DB_USER = $dbUser
         INTERVIEW_DB_PASSWORD = $password
+        INTERVIEW_JWT_SIGNING_KEY = Get-InterviewSigningKey
     }
     if ($promptedGeminiKey) { $backendEnv.GEMINI_API_KEY = $promptedGeminiKey }
     $backend = Start-LoggedProcess -Program $java -Arguments @('-jar', $jarRelative) -Directory $backendDir -Name 'backend' -Environment $backendEnv

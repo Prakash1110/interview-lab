@@ -69,7 +69,7 @@ class SystemDesignPractice {
     }
 
     Practice prepare(Difficulty difficulty, Mode mode) {
-        DesignScenario design = mode == Mode.DEMO ? demoScenario(difficulty) : coach.designScenario(difficulty, mode);
+        DesignScenario design = coach.designScenario(difficulty, mode);
         List<Question> plan = STAGES.stream()
                 .map(stage -> new Question(stage.label(), stage.prompt(), "", "", stage.rubric()))
                 .toList();
@@ -83,30 +83,6 @@ class SystemDesignPractice {
         String strength = covered.isEmpty() ? "The answer could be more specific to this stage."
                 : "The answer touches on " + String.join(", ", covered) + ".";
         return new FeedbackItem(turn.number(), strength, stage.rubric(), covered.size() * 2);
-    }
-
-    private static DesignScenario demoScenario(Difficulty difficulty) {
-        return switch (difficulty) {
-            case EASY -> new DesignScenario(difficulty, "Team Room Booking", """
-                    Design a room-booking service for 1,000 employees at one campus. Employees can find an available
-                    room, reserve it, and cancel reservations. Thirty rooms receive about 300 bookings per day.
-                    Prevent overlapping confirmations, even when two employees try to book the same period.
-                    Search should usually respond within 500 ms.
-                    """.strip());
-            case MEDIUM -> new DesignScenario(difficulty, "Parcel Tracking Updates", """
-                    Design a tracking service for 500,000 parcels per day. Several carriers submit events that can
-                    be duplicated or arrive out of order. Customers can view the latest status and opt into
-                    notifications. New events should appear within five seconds, and tracking history is retained
-                    for 90 days. The tracking API targets 99.9% availability.
-                    """.strip());
-            case HARD -> new DesignScenario(difficulty, "Global Inventory Reservations", """
-                    Design inventory reservations for a marketplace operating in four regions. Shoppers reserve
-                    items during checkout and either confirm the purchase or let the hold expire after ten minutes.
-                    Handle up to 60,000 reservation attempts per second during drops. Do not oversell, even during
-                    a region failure. Inventory reads should finish within 150 ms in the shopper's home region.
-                    Explain what customers can still do when a region is unreachable.
-                    """.strip());
-        };
     }
 
     record Practice(DesignScenario design, List<Question> plan) {

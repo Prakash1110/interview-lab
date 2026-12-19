@@ -1,0 +1,71 @@
+.panel {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 19px;
+  overflow-wrap: anywhere;
+  scroll-margin-block: 16px;
+}
+.header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.header h2 { font-size: 17px; letter-spacing: -.02em; }
+.header p, .wait { font-size: 13px; color: var(--muted); }
+.analyze {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 9px;
+  border: 1px solid #80a28e;
+  background: var(--mint);
+  color: var(--green);
+  font-size: 14px;
+  font-weight: 700;
+}
+.analyze:hover:not(:disabled) { background: #daecde; }
+.wait, .error { margin-top: 12px; }
+.error { color: #862d21; font-size: 14px; }
+.overview {
+  margin-top: 17px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 15px 18px;
+  border-radius: 10px;
+  background: var(--canvas);
+  font-size: 14px;
+}
+.score {
+  flex-shrink: 0;
+  color: var(--green);
+  border-right: 1px solid #ccdace;
+  padding-right: 18px;
+}
+.score strong { display: block; font-size: 30px; line-height: 1.15; }
+.score span { font-size: 15px; font-weight: 600; }
+.score small { font-weight: 600; }
+.demo { display: block; margin-bottom: 3px; font-size: 13px; color: #81501d; }
+.sections { margin-top: 18px; display: grid; gap: 20px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sections h3 { display: flex; align-items: center; gap: 7px; font-size: 15px; color: var(--green); }
+.sections ul, .sections p { margin: 7px 0 0; color: var(--muted); font-size: 14px; }
+.sections ul { padding-left: 18px; }
+.sections li + li { margin-top: 6px; }
+.sections li::marker { color: #65927d; }
+@media (prefers-reduced-motion: no-preference) {
+  .loader { animation: spin 1.2s linear infinite; }
+}
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (max-width: 980px) {
+  .sections { grid-template-columns: 1fr; gap: 15px; }
+}
+@media (max-width: 620px) {
+  .panel { margin-top: 12px; }
+  .header { grid-template-columns: auto minmax(0, 1fr); }
+  .header button { grid-column: 1 / -1; justify-content: center; }
+  .overview { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px; }
+  .score { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; padding: 0; border: 0; }
+}

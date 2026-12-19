@@ -9,6 +9,7 @@ export type Feedback = {
   questions: { number: number; strength: string; improvement: string; score?: number | null }[];
   nextSteps: string[];
 };
+export type Evaluation = "QUEUED" | "PROCESSING" | "RETRYING" | "FAILED" | "COMPLETED";
 export type Interview = {
   id: string;
   role: string;
@@ -16,6 +17,8 @@ export type Interview = {
   questionCount: number;
   turns: Turn[];
   feedback: Feedback | null;
+  followUpStatus?: "PROCESSING" | "FAILED" | null;
+  evaluation?: Evaluation | null;
   design?: DesignScenario | null;
 };
 export type History = {
@@ -25,29 +28,25 @@ export type History = {
   answered: number;
   total: number;
   completed: boolean;
+  evaluation?: Evaluation | null;
   updatedAt: string;
   designDifficulty?: DesignDifficulty | null;
 };
 
-export const activeKey = "interview-lab-active";
-
-function workspaceKey() {
-  const storageKey = "interview-lab-workspace";
-  const current = localStorage.getItem(storageKey);
-  if (current) return current;
-  const key = crypto.randomUUID();
-  localStorage.setItem(storageKey, key);
-  return key;
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
-  headers.set("X-Workspace-Key", workspaceKey());
   if (init?.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
-  const response = await fetch(`/api${path}`, { ...init, headers, cache: "no-store" });
+  const response = await fetch("/api" + path, { ...init, headers, credentials: "same-origin", cache: "no-store" });
   if (!response.ok) {
     const problem = await response.json().catch(() => null);
-    throw new Error(problem?.detail ?? problem?.message ?? "The interview server could not complete the request. Try again.");
+    throw new ApiError(response.status, problem?.detail ?? problem?.message ?? "The interview server could not complete the request. Try again.");
   }
   return response.status === 204 ? undefined as T : response.json();
 }
